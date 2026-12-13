@@ -45,7 +45,7 @@ jobs:
 
       - name: Decode Android signing key
         id: signing
-        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+        if: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
         run: |
@@ -314,3 +314,73 @@ jobs:
           name: windows-installers
           path: desktop/build/compose/binaries/main/exe/*.exe
           if-no-files-found: error
+
+  release:
+    name: Publish Release
+    needs:
+      - build-apk
+      - linux-app
+      - linux-deb
+      - linux-appimage
+      - linux-rpm
+      - linux-arch
+      - windows-package
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-artifacts
+
+      - name: Collect release assets
+        shell: bash
+        run: |
+          mkdir -p dist
+          while IFS= read -r -d '' file; do
+            cp "$file" "dist/$(basename "$file")"
+          done < <(find release-artifacts -type f -print0)
+
+          if compgen -G "dist/*-release.apk" > /dev/null; then
+            rm -f dist/*-debug.apk
+          fi
+
+          if [ -z "$(ls -A dist)" ]; then
+            echo "No release assets collected" >&2
+            exit 1
+          fi
+
+          ls -lh dist
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION_NAME=$(sed -n 's/.*VERSION_NAME = "\(.*\)".*/\1/p' build-logic/src/main/kotlin/ProjectConfig.kt | head -n1)
+          VERSION_NAME=${VERSION_NAME:-1.0.0}
+          VERSION_CODE=$(git rev-list --count HEAD)
+
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+            TITLE="Mexpa $TAG"
+          else
+            TAG="v${VERSION_NAME}-r${VERSION_CODE}"
+            TITLE="Mexpa v${VERSION_NAME} (${VERSION_CODE})"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --target "${{ github.sha }}" \
+              --title "$TITLE" \
+              --generate-notes
+          fi
